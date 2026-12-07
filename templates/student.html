@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% block title %}学生观看页 · {{ code }}{% endblock %}
+{% block content %}
+<section class="student-stage">
+  <div class="board-frame">
+    <div class="board-topbar">
+      <div class="board-title-wrap">
+        <span class="board-eyebrow">GEOMETRY PROOF · 实时板书</span>
+        <h1 id="board-title">几何证明板书</h1>
+      </div>
+      <div class="board-status">
+        <span id="conn-dot" class="conn-dot connecting"></span>
+        <span id="conn-text">连接中…</span>
+        <span class="board-code">课堂 <code>{{ code }}</code></span>
+      </div>
+    </div>
+
+    <ol id="board-steps" class="chalk-board" aria-live="polite" aria-label="当前板书"></ol>
+
+    <div id="board-empty" class="board-empty">
+      <p>板书还是空的</p>
+      <span>老师揭开第一步后，这里会逐行出现证明内容。</span>
+    </div>
+
+    <div class="board-foot">
+      <span>只显示老师此刻已公开的文字</span>
+      <span id="board-version" class="board-version"></span>
+    </div>
+  </div>
+  <p class="stage-hint">
+    页面自动跟随讲师操作；网络断线会自动重连并追上当前板书，
+    迟到的旧更新带有版本号，不会把已收起的步骤重新放回来。
+  </p>
+</section>
+
+<script>window.ROOM_CODE = {{ code|tojson }};</script>
+<script src="{{ url_for('static', filename='sync.js') }}"></script>
+<script src="{{ url_for('static', filename='student.js') }}"></script>
+{% endblock %}

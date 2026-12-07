@@ -1,0 +1,55 @@
+{% extends "base.html" %}
+{% block title %}讲师页 · {{ code }}{% endblock %}
+{% block content %}
+<section class="teacher-head">
+  <div class="teacher-titlebox">
+    <h1 id="room-title">加载课堂中…</h1>
+    <div class="code-line">
+      <span class="code-tag">课堂码 <code id="room-code">{{ code }}</code></span>
+      <button id="copy-link" class="btn tiny" type="button">复制学生链接</button>
+      <a id="student-link" class="btn tiny ghost" href="/student/{{ code }}" target="_blank" rel="noopener">
+        打开学生页 ↗
+      </a>
+    </div>
+  </div>
+  <div class="teacher-tools">
+    <span id="teacher-sync" class="sync-pill" title="讲师页每 4 秒与服务器核对一次版本">● 已加载</span>
+    <button id="reset-btn" class="btn danger ghost" type="button">重置整板</button>
+  </div>
+</section>
+
+<div id="global-banner"></div>
+
+<section class="legend">
+  <span class="legend-item"><i class="dot revealed"></i>已公开（学生可见）</span>
+  <span class="legend-item"><i class="dot hidden"></i>未揭开</span>
+  <span class="legend-item"><i class="dot collapsed"></i>改写级联收起，待重新揭开</span>
+</section>
+
+<section id="step-list" class="step-list" aria-label="证明步骤列表">
+  <p class="muted">正在加载板书…</p>
+</section>
+
+<section class="add-panel">
+  <h2>录入新的证明步骤</h2>
+  <form id="add-form" class="add-form">
+    <label class="field-label" for="add-content">步骤正文</label>
+    <textarea id="add-content" name="content" rows="3" maxlength="4000" required
+      placeholder="例如：作辅助线 AD ⊥ BC，垂足为 D。"></textarea>
+
+    <fieldset class="prereq-fieldset">
+      <legend>本步用到的前提（勾选已录入的步骤；不勾选表示该步无需前提）</legend>
+      <div id="add-prereqs" class="check-grid">
+        <p class="muted">先添加至少一个步骤，才能为后续步骤选择前提。</p>
+      </div>
+    </fieldset>
+
+    <div class="form-actions">
+      <button class="btn primary" type="submit">＋ 添加步骤（未公开）</button>
+    </div>
+  </form>
+</section>
+
+<script>window.ROOM_CODE = {{ code|tojson }};</script>
+<script src="{{ url_for('static', filename='teacher.js') }}"></script>
+{% endblock %}

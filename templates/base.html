@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}几何证明板书{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/">
+      <span class="brand-mark">∟</span>
+      <span>几何证明板书</span>
+      <span class="brand-sub">Flask · SQLite · 实时跟随</span>
+    </a>
+    <nav class="topnav">
+      <a href="/">首页</a>
+      <a href="/teacher/demo">讲师页（示例课堂）</a>
+      <a href="/student/demo">学生观看页（示例课堂）</a>
+    </nav>
+  </header>
+
+  <main class="page">
+    {% block content %}{% endblock %}
+  </main>
+
+  <div id="toasts" class="toasts" aria-live="assertive"></div>
+  {% block scripts %}{% endblock %}
+</body>
+</html>

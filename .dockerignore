@@ -1,0 +1,23 @@
+.git
+.gitignore
+docker-compose.yml
+Dockerfile
+.dockerignore
+README.md
+
+# 运行数据与缓存
+data/
+/data/
+*.db
+*.db-wal
+*.db-shm
+__pycache__/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+node_modules/
+
+# 测试产物
+tests/__pycache__/

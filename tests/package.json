@@ -1,0 +1,13 @@
+{
+  "name": "proofboard-tests",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Optional DOM smoke test dependencies for the Proof Board delivery",
+  "scripts": {
+    "dom-smoke": "node dom_smoke.cjs",
+    "sync-test": "node test_sync.js"
+  },
+  "devDependencies": {
+    "jsdom": "^24.1.3"
+  }
+}

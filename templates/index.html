@@ -1,0 +1,115 @@
+{% extends "base.html" %}
+{% block title %}几何证明板书 · 首页{% endblock %}
+{% block content %}
+<section class="hero">
+  <h1>逐步揭开的几何证明板书</h1>
+  <p class="hero-lead">
+    老师录入证明步骤与每一步用到的前提；前提全部公开后才能揭开下一步。
+    讲错要改写时，这一步及所有直接、间接用到它的推导会一起收起，无关步骤保留。
+    学生页实时跟随，断线重连自动追上当前板书，迟到的旧更新不会让已收起的步骤复活。
+  </p>
+  <div class="hero-actions">
+    <a class="btn primary large" href="/teacher/demo">进入示例课堂（讲师页）</a>
+    <a class="btn large" href="/student/demo">打开学生观看页</a>
+  </div>
+</section>
+
+<section class="role-grid">
+  <article class="role-card">
+    <h2>👩‍🏫 讲师页</h2>
+    <ul>
+      <li>录入证明步骤，勾选该步用到的前提步骤</li>
+      <li>前提未公开时点击“揭开”，会列出还缺哪几步，板书不变</li>
+      <li>“改写”会先级联收起本步与全部下游推导</li>
+      <li>保存后按前提顺序重新逐步揭开</li>
+    </ul>
+    <a class="btn" href="/teacher/demo">打开讲师页</a>
+  </article>
+  <article class="role-card board-preview">
+    <h2>👀 学生观看页</h2>
+    <ul>
+      <li>黑板样式，只显示此刻已公开的文字</li>
+      <li>每次讲师操作后通过 SSE 即时跟进</li>
+      <li>断线自动重连，重连后拉取权威快照</li>
+      <li>版本号守卫丢弃迟到的旧快照</li>
+    </ul>
+    <a class="btn" href="/student/demo">打开学生页</a>
+  </article>
+</section>
+
+<section class="create-panel">
+  <h2>创建新课堂</h2>
+  <form id="create-form" class="create-form">
+    <input type="text" name="title" maxlength="80"
+           placeholder="课堂标题（可留空，例如：勾股定理证明）">
+    <label class="check-line">
+      <input type="checkbox" name="sample" checked>
+      同时载入“等腰三角形两底角相等”示例步骤
+    </label>
+    <button class="btn primary" type="submit">创建并进入讲师页</button>
+  </form>
+  <p class="form-hint">也可以创建空白课堂，由老师逐条录入。</p>
+</section>
+
+<section class="room-list-panel">
+  <h2>本机课堂 <button id="rooms-refresh" class="btn tiny" type="button">刷新</button></h2>
+  <div id="rooms-list" class="rooms-list"><p class="muted">加载中…</p></div>
+</section>
+
+<script>
+(function () {
+  const form = document.getElementById('create-form');
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const title = form.title.value.trim();
+    const sample = form.sample.checked;
+    const btn = form.querySelector('button[type=submit]');
+    btn.disabled = true;
+    try {
+      const res = await fetch('/api/rooms', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({title, sample})
+      });
+      const body = await res.json();
+      if (!res.ok || !body.ok) throw new Error(body.message || '创建失败');
+      location.href = '/teacher/' + body.state.code;
+    } catch (err) {
+      alert('创建课堂失败：' + err.message);
+      btn.disabled = false;
+    }
+  });
+
+  async function loadRooms() {
+    const box = document.getElementById('rooms-list');
+    try {
+      const res = await fetch('/api/rooms');
+      const rooms = await res.json();
+      if (!rooms.length) { box.innerHTML = '<p class="muted">还没有课堂。</p>'; return; }
+      box.innerHTML = '';
+      rooms.forEach(r => {
+        const row = document.createElement('div');
+        row.className = 'room-row';
+        row.innerHTML =
+          '<div class="room-info"><strong></strong> <span class="room-code"></span>' +
+          '<span class="room-stats"></span></div>' +
+          '<div class="room-links"><a class="btn tiny" target="_blank">讲师页</a>' +
+          '<a class="btn tiny ghost" target="_blank">学生页</a></div>';
+        row.querySelector('strong').textContent = r.title || r.code;
+        row.querySelector('.room-code').textContent = '课堂码 ' + r.code;
+        row.querySelector('.room-stats').textContent =
+          `步骤 ${r.step_count} · 已公开 ${r.revealed_count}`;
+        const links = row.querySelectorAll('a');
+        links[0].href = '/teacher/' + r.code;
+        links[1].href = '/student/' + r.code;
+        box.appendChild(row);
+      });
+    } catch (err) {
+      box.innerHTML = '<p class="muted">课堂列表加载失败：' + err.message + '</p>';
+    }
+  }
+  document.getElementById('rooms-refresh').addEventListener('click', loadRooms);
+  loadRooms();
+})();
+</script>
+{% endblock %}
