@@ -4,6 +4,8 @@
 每一步必须在其所有前提步骤都已公开后才能揭开；讲错需要改写某步时，
 该步及其所有直接 / 间接依赖它的步骤会被一起收起，无关步骤保留；
 学生页实时跟随，断线重连自动追上当前板书，迟到的旧更新不会把已收起的步骤放回来。
+讲师连点“揭开此步”时，短时间内的点击会合成一组一次发出，回包丢失可按原组重试，
+已处理的步骤不会重复揭开。
 
 ## 快速开始（Docker Compose，推荐）
 
@@ -55,10 +57,14 @@ DB_PATH=./data/board.db python server.py --host 0.0.0.0 --port 8000
 1. 打开讲师页，底部“录入新的证明步骤”：填写正文，勾选**本步用到的前提步骤**
    （前提必须是已录入的步骤；不勾选表示该步无需前提）。
 2. 每张步骤卡片有两个操作：
-   - **揭开此步**：服务端检查全部前提是否为“已公开”。
+   - **揭开此步**：点击不会立即发请求——约 0.45 秒窗口内的连点会**合成一组**
+     一次发出（卡片先标“待处理”，发出后标“提交中…”）。服务端按点击顺序
+     逐步处理，每步都用处理到该步时的板书核对前提：
      - 条件满足 → 步骤变为“已公开”，学生端立刻出现；
-     - 条件不满足 → 返回 `409 reveal_blocked`，卡片内列出还缺哪几步
-       （位置、正文摘要、当前状态），**板书不发生任何变化**。
+     - 条件不满足 → 该步记为“被拦”，卡片内列出还缺哪几步
+       （位置、正文摘要、当前状态），**同组后续点击照常处理**，板书只反映成功揭开的步骤。
+   - 整组只返回一份完整讲师板书；回包丢失时页面出现重试条，可按原组重试
+     （详见下文“连点合发与丢回包重试”）。
    - **改写**：先调用级联收起接口，把目标步骤与依赖图中所有直接 / 间接使用它的
      步骤全部置为“已收起·待重揭”（琥珀色），随后卡片切换为编辑表单，
      正文预填、前提可调整（保存时做环检测，循环依赖会被拒绝并回滚）。
@@ -82,6 +88,23 @@ DB_PATH=./data/board.db python server.py --host 0.0.0.0 --port 8000
   收起的步骤播放淡出后移除。
 - 讲师页每 4 秒核对一次版本；编辑表单打开期间暂停自动重渲染，避免打断输入。
 
+### 连点合发与丢回包重试（幂等设计）
+
+- 讲师页把约 0.45 秒窗口内的多次“揭开此步”点击合并为一个
+  `POST /api/rooms/<code>/reveal-batch` 请求，请求体为
+  `{"batch_id": "<客户端生成的幂等键>", "step_ids": [按点击顺序]}`；
+  整组只返回一份完整讲师板书。等回包期间继续点击的步骤标为“待处理”，
+  会作为下一组自动发出。
+- 服务端在一个事务内按数组顺序逐步处理：每步用**处理到该步时**的板书状态
+  核对前提（同组前序揭开即时生效）；缺前提的步骤记入 `results`（`blocked` +
+  `missing`）并继续后续步骤；每次成功揭开各自写入一条事件（版本 +1、
+  内嵌操作后公开快照），因此学生端仍**按顺序收到每一步的公开板书**。
+- `batch_id` 是幂等键：处理结果（含每步状态与缺失清单）存入
+  `reveal_batches` 表。回包丢失后用原 `batch_id` 重试时，服务端**不做任何写入**，
+  直接返回当时存下的结果与**当前**完整板书（`replayed: true`）——
+  所以已处理的步骤沿用当时的结果；若另一窗口已把其中一步收起，重试后它仍收着。
+  同一 `batch_id` 携带不同内容重放会被 `409 batch_conflict` 拒绝。
+
 ### 级联收起算法
 
 依赖边方向为“使用方 → 前提”（步骤 S 用到 P，记 `S -> P`）。
@@ -99,8 +122,8 @@ DB_PATH=./data/board.db python server.py --host 0.0.0.0 --port 8000
 ├── requirements.txt          # Flask 3.1.3 / gunicorn 27.0.1（已按验证版本锁定）
 ├── server.py                 # Flask 应用：页面、JSON API、SSE 流、事务包装
 ├── proofboard/
-│   ├── db.py                 # SQLite schema、连接、WAL、demo 引导
-│   ├── logic.py              # 依赖图、揭开校验、级联收起、改写/环检测、版本事件
+│   ├── db.py                 # SQLite schema（含幂等批次表）、连接、WAL、demo 引导
+│   ├── logic.py              # 依赖图、揭开校验、批量揭开/幂等、级联收起、环检测、版本事件
 │   └── seed.py               # 示例证明（等腰三角形两底角相等）
 ├── templates/                # base / index / teacher / student（Jinja）
 ├── static/
@@ -109,9 +132,9 @@ DB_PATH=./data/board.db python server.py --host 0.0.0.0 --port 8000
 │   ├── teacher.js            # 讲师页全部交互
 │   └── student.js            # 学生页 SSE + 轮询兜底 + 差量渲染
 └── tests/
-    ├── test_logic.py         # 11 个 unittest（Flask test client + 临时 SQLite）
+    ├── test_logic.py         # 19 个 unittest（Flask test client + 临时 SQLite）
     ├── test_sync.js          # BoardSync 6 组 Node 断言
-    └── selfcheck_http.py     # 对运行中服务的 45 项端到端自检（纯标准库）
+    └── selfcheck_http.py     # 对运行中服务的 63 项端到端自检（纯标准库）
 ```
 
 ## HTTP API 摘要
@@ -125,14 +148,18 @@ DB_PATH=./data/board.db python server.py --host 0.0.0.0 --port 8000
 | `GET` | `/api/rooms/<code>` | 讲师完整状态（含 hidden/collapsed 与依赖） |
 | `GET` | `/api/boards/<code>` | 学生权威公开快照（仅 revealed + version） |
 | `POST` | `/api/rooms/<code>/steps` | 录入步骤 `{content, prereq_ids}` |
-| `POST` | `/api/steps/<id>/reveal` | 揭开；前提缺失返回 409 与 `missing` |
+| `POST` | `/api/rooms/<code>/reveal-batch` | 连点合发：`{batch_id, step_ids}`，按序处理、整组返回一份板书；同 `batch_id` 重试幂等 |
+| `POST` | `/api/steps/<id>/reveal` | 单步揭开；前提缺失返回 409 与 `missing` |
 | `POST` | `/api/steps/<id>/collapse` | 改写前级联收起，返回 `collapsed_ids` |
 | `PUT` | `/api/steps/<id>` | 保存改写 `{content, prereq_ids}`（环检测 + 级联不变量） |
 | `POST` | `/api/rooms/<code>/reset` | 全部收回为 hidden |
 | `GET` | `/api/stream/<code>` | SSE：`snapshot` / `update` 帧 |
 
 错误体统一为 `{"ok": false, "error": "...", "message": "..."}`；
-`reveal_blocked` 额外带 `missing: [{id,pos,state,content,snippet}]`。
+`reveal_blocked` 额外带 `missing: [{id,pos,state,content,snippet}]`；
+`batch_conflict` 表示幂等键被另一组内容不同的请求占用。
+批量接口的逐步结果在 `results: [{step_id,pos,status,missing?}]` 中，
+`status` 为 `revealed` / `already_revealed` / `blocked`。
 
 ## 自测
 
@@ -145,7 +172,9 @@ python3 -m unittest discover -s tests -v
 
 覆盖：demo 种子、页面渲染、缺前提拦截与板书不变、按序揭开、
 级联收起集合与无关步骤保留、改写后按序重揭、循环依赖回滚、
-非法输入、重置、事件版本单调与事件内嵌快照、SSE 首帧。
+非法输入、重置、事件版本单调与事件内嵌快照、SSE 首帧，
+以及批量揭开（按点击顺序核对前提、被拦续行、幂等重试、
+他端收起后重试不复活、batch_id 冲突与参数校验、重复 id 去重）。
 
 ### 2. 前端版本守卫纯逻辑测试
 
@@ -164,8 +193,10 @@ node tests/test_sync.js
 python3 tests/selfcheck_http.py --base http://127.0.0.1:8000 --demo-flow
 ```
 
-脚本自建随机课堂并用真实 SSE 客户端走查全流程；`--demo-flow` 会对内置 demo
-做一次完整揭开并在结束后重置。仅使用 Python 标准库。
+脚本自建随机课堂并用真实 SSE 客户端走查全流程，包括连点合发
+（一组一请求、学生端按序收每步帧、被拦续行）与**真实丢回包**
+（客户端发完请求即断开、不读响应，服务器照常提交，随后原组重试验证幂等）；
+`--demo-flow` 会对内置 demo 做一次完整揭开并在结束后重置。仅使用 Python 标准库。
 
 ### 4. 可选：jsdom DOM 接线冒烟
 
@@ -177,26 +208,28 @@ node dom_smoke.cjs               # 或：npm run dom-smoke
 
 该脚本用 jsdom 挂载仓库里真实的 `teacher.js` / `student.js` / `sync.js`
 与运行中的真实 API，模拟点击“揭开 / 改写 / 保存 / 提交录入”、SSE 帧派发、
-收起动画与旧帧丢弃，共 28 项断言（不需要真实浏览器）。
+收起动画与旧帧丢弃，以及连点合发（一窗一请求、待处理/提交中标记、
+等回包期间继续点、丢回包后原组重试且复用同一 batch_id），不需要真实浏览器。
 `node test_sync.js` 不依赖任何 npm 包。
 
-### 本次交付环境的实测记录（2026-12-06）
+### 本次交付环境的实测记录（2026-12-07，连点合发更新）
 
 在本工作沙箱（Python 3.11.2 / Node 22 / 无 Docker 守护进程）中实际执行：
 
 | 验证 | 命令 / 方式 | 结果 |
 | --- | --- | --- |
-| Python 集成测试 | `python3 -m unittest discover -s tests` | **11/11 通过** |
+| Python 集成测试 | `python3 -m unittest discover -s tests` | **19/19 通过**（含 8 个批量揭开用例） |
 | 同步守卫测试 | `node tests/test_sync.js` | **6/6 组通过** |
 | JS 语法 | `node --check` 三个脚本 | 全部通过 |
 | 生产同款启动 | 与 Dockerfile 相同的 gunicorn 参数（1 worker / gthread / 64 线程）+ 全新 SQLite | 健康检查 200 |
-| HTTP 端到端 | `tests/selfcheck_http.py --demo-flow`（真实 SSE 采集线程） | **45/45 通过，0 失败** |
-| 浏览器 DOM 接线冒烟 | `node tests/dom_smoke.cjs`（jsdom 24，挂载真实页面脚本 + 真实 API，模拟点击与 SSE 帧） | **28/28 通过**（含旧帧丢弃后 B 不复活、收起动画移除、编辑保存全流程） |
-| Compose 配置校验 | 官方 Compose v2.32.4 `docker compose -f docker-compose.yml config` | 渲染通过：端口 `8000:8000`、卷 `proofboard-data:/data`、健康检查、环境变量正确 |
-| Flask 直跑入口 | `python server.py --host 127.0.0.1 --port 8001` | 页面 / API / SSE 首帧正常 |
+| HTTP 端到端 | `tests/selfcheck_http.py --demo-flow`（真实 SSE 采集线程 + 真实丢回包） | **63/63 通过，0 失败** |
+| 浏览器 DOM 接线冒烟 | `node tests/dom_smoke.cjs`（jsdom 24，挂载真实页面脚本 + 真实 API） | **46/46 通过**（含连点合发一窗一请求、等回包继续点、丢回包原组重试复用 batch_id 且 replayed=true） |
+| 手动演示 | 对 demo 课堂发一组 3 步批量揭开 → 学生板书逐步到位；同 batch_id 重试 → replayed=true、版本不变 | 通过 |
 
-自检过程中还验证了：SSE `update` 版本严格单调、每个事件内嵌快照版本与帧版本一致、
-重连新连接首帧版本与 REST 权威版本一致、循环依赖 400 且事务回滚。
+丢回包场景的自检方式：客户端把请求完整发出后立即断开 TCP、不读响应；
+gunicorn 线程 worker 照常把请求处理并提交（版本 +2），随后用同一 `batch_id`
+重试，断言 `replayed=true`、结果与当时一致、版本不再变化；
+再经另一“窗口”收起其中一步后重试，该步仍保持收起。
 
 ## 验证边界与未完成项
 

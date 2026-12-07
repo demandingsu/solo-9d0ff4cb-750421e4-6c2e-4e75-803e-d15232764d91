@@ -153,6 +153,41 @@ def create_app(db_path: str | None = None) -> Flask:
     def reveal_step(step_id: int):
         return _run_mutation(lambda conn: logic.reveal_step(conn, step_id))
 
+    @app.post("/api/rooms/<code>/reveal-batch")
+    def reveal_batch(code: str):
+        """连点合发：一组“揭开此步”点击合并为一个请求。
+
+        请求体 ``{"batch_id": "...", "step_ids": [..]}``；按数组顺序逐步处理，
+        每步用处理到该步时的板书核对前提。整组只返回一份完整讲师板书；
+        每次成功揭开各自产生一条事件，学生端按序收到每步公开板书。
+        同一 batch_id 重试（回包丢失）时返回当时的结果与当前板书，不重复写入。
+        """
+        body = request.get_json(silent=True) or {}
+        conn = db.connect(app.config["DB_PATH"])
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            results, state, replayed = logic.reveal_batch(
+                conn, code, body.get("batch_id"), body.get("step_ids")
+            )
+            conn.commit()
+        except logic.BoardError as exc:
+            conn.rollback()
+            return _error_response(exc)
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        return jsonify(
+            {
+                "ok": True,
+                "batch_id": body.get("batch_id"),
+                "replayed": replayed,
+                "results": results,
+                "state": state,
+            }
+        )
+
     @app.post("/api/steps/<int:step_id>/collapse")
     def collapse_step(step_id: int):
         """点击“改写”时调用：先级联收起，再进入编辑表单。"""
@@ -258,6 +293,11 @@ def create_app(db_path: str | None = None) -> Flask:
             )
         if isinstance(exc, (logic.RoomNotFound, logic.StepNotFound)):
             return jsonify({"ok": False, "error": "not_found", "message": str(exc)}), 404
+        if isinstance(exc, logic.BatchConflict):
+            return (
+                jsonify({"ok": False, "error": "batch_conflict", "message": str(exc)}),
+                409,
+            )
         if isinstance(exc, logic.CycleError):
             return jsonify({"ok": False, "error": "cycle", "message": str(exc)}), 400
         if isinstance(exc, logic.ValidationError):

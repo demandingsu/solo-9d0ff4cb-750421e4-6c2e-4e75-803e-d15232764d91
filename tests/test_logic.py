@@ -234,6 +234,210 @@ class CascadeRewriteTests(ProofBoardTestBase):
         self.assertEqual(res.status_code, 400)
 
 
+class BatchRevealTests(ProofBoardTestBase):
+    """连点合发：批量揭开接口的顺序处理、拦截续行、幂等重试。"""
+
+    _counter = 0
+
+    def batch(self, code: str, step_ids, batch_id: str | None = None):
+        if batch_id is None:
+            BatchRevealTests._counter += 1
+            batch_id = f"test-batch-{BatchRevealTests._counter:04d}"
+        return self.client.post(
+            f"/api/rooms/{code}/reveal-batch",
+            json={"batch_id": batch_id, "step_ids": step_ids},
+        )
+
+    def ok_batch(self, code: str, step_ids, batch_id: str | None = None):
+        res = self.batch(code, step_ids, batch_id)
+        self.assertEqual(res.status_code, 200, res.get_data(as_text=True))
+        return res.get_json()
+
+    def events(self, code: str):
+        conn = db.connect(self.db_path)
+        try:
+            rows = conn.execute(
+                "SELECT seq, version, type, payload_json FROM events "
+                "WHERE classroom_code = ? ORDER BY seq",
+                (code,),
+            ).fetchall()
+        finally:
+            conn.close()
+        return [
+            {
+                "seq": r["seq"],
+                "version": r["version"],
+                "type": r["type"],
+                "payload": json.loads(r["payload_json"]),
+            }
+            for r in rows
+        ]
+
+    def test_batch_processes_in_click_order_against_evolving_board(self):
+        code = self.create_room()
+        a = self.add_step(code, "A 已知")
+        b = self.add_step(code, "B 用 A", [a["id"]])
+        c = self.add_step(code, "C 用 B", [b["id"]])
+
+        before = len(self.events(code))
+        body = self.ok_batch(code, [a["id"], b["id"], c["id"]])
+        self.assertFalse(body["replayed"])
+        self.assertEqual(
+            [r["status"] for r in body["results"]],
+            ["revealed", "revealed", "revealed"],
+        )
+        # 整组只返回一份完整讲师板书
+        self.assertEqual(
+            [s["state"] for s in body["state"]["steps"]],
+            ["revealed", "revealed", "revealed"],
+        )
+        self.assertEqual(self.board_ids(code), [a["id"], b["id"], c["id"]])
+
+        # 每次成功揭开各产生一条事件，版本单调，内嵌快照逐步增长（学生端按序收帧）
+        new_events = self.events(code)[before:]
+        self.assertEqual([e["type"] for e in new_events], ["step_revealed"] * 3)
+        versions = [e["version"] for e in new_events]
+        self.assertEqual(versions, sorted(versions))
+        self.assertEqual(len(set(versions)), 3)
+        self.assertEqual(
+            [[s["id"] for s in e["payload"]["board"]["steps"]] for e in new_events],
+            [[a["id"]], [a["id"], b["id"]], [a["id"], b["id"], c["id"]]],
+        )
+        self.assertTrue(all(e["payload"]["batch_id"] == body["batch_id"] for e in new_events))
+
+    def test_batch_blocked_steps_reported_and_later_clicks_continue(self):
+        code = self.create_room()
+        a = self.add_step(code, "A 已知")
+        b = self.add_step(code, "B 用 A", [a["id"]])
+        c = self.add_step(code, "C 用 B", [b["id"]])
+
+        # 倒序连点 C、B、A：C、B 被拦并指出缺哪步，A 照常揭开
+        body = self.ok_batch(code, [c["id"], b["id"], a["id"]])
+        statuses = {r["step_id"]: r for r in body["results"]}
+        self.assertEqual(statuses[c["id"]]["status"], "blocked")
+        self.assertEqual([m["pos"] for m in statuses[c["id"]]["missing"]], [2])
+        self.assertEqual(statuses[b["id"]]["status"], "blocked")
+        self.assertEqual([m["pos"] for m in statuses[b["id"]]["missing"]], [1])
+        self.assertEqual(statuses[a["id"]]["status"], "revealed")
+        self.assertEqual(self.board_ids(code), [a["id"]])
+
+        # 后续一组按顺序揭开 B、C
+        body2 = self.ok_batch(code, [b["id"], c["id"]])
+        self.assertEqual([r["status"] for r in body2["results"]], ["revealed", "revealed"])
+        self.assertEqual(self.board_ids(code), [a["id"], b["id"], c["id"]])
+
+    def test_batch_replay_is_idempotent(self):
+        code = self.create_room()
+        a = self.add_step(code, "A")
+        b = self.add_step(code, "B 用 A", [a["id"]])
+        bid = "replay-batch-0001"
+
+        first = self.ok_batch(code, [a["id"], b["id"]], batch_id=bid)
+        events_after_first = self.events(code)
+        version_after_first = self.client.get(f"/api/boards/{code}").get_json()["version"]
+
+        # 回包丢失后的原样重试：沿用当时结果，不产生任何新事件
+        second = self.ok_batch(code, [a["id"], b["id"]], batch_id=bid)
+        self.assertTrue(second["replayed"])
+        self.assertEqual(second["results"], first["results"])
+        self.assertEqual(self.events(code), events_after_first)
+        self.assertEqual(
+            self.client.get(f"/api/boards/{code}").get_json()["version"],
+            version_after_first,
+        )
+        # 讲师板书以当前状态为准
+        self.assertEqual(
+            [s["state"] for s in second["state"]["steps"]], ["revealed", "revealed"]
+        )
+
+    def test_batch_replay_after_other_window_collapsed_keeps_collapsed(self):
+        code = self.create_room()
+        a = self.add_step(code, "A")
+        b = self.add_step(code, "B 用 A", [a["id"]])
+        bid = "replay-batch-0002"
+
+        first = self.ok_batch(code, [a["id"], b["id"]], batch_id=bid)
+        self.assertEqual([r["status"] for r in first["results"]], ["revealed", "revealed"])
+
+        # 另一窗口将 B 级联收起
+        self.assertEqual(self.client.post(f"/api/steps/{b['id']}/collapse").status_code, 200)
+
+        # 重试原组：B 仍保持收起；结果沿用当时（revealed），板书是当前状态
+        second = self.ok_batch(code, [a["id"], b["id"]], batch_id=bid)
+        self.assertTrue(second["replayed"])
+        self.assertEqual(second["results"], first["results"])
+        states = {s["id"]: s["state"] for s in second["state"]["steps"]}
+        self.assertEqual(states[b["id"]], "collapsed")
+        self.assertEqual(states[a["id"]], "revealed")
+        self.assertEqual(self.board_ids(code), [a["id"]])
+
+    def test_batch_id_conflict_on_different_payload(self):
+        code = self.create_room()
+        a = self.add_step(code, "A")
+        b = self.add_step(code, "B")
+        bid = "conflict-batch-01"
+        self.ok_batch(code, [a["id"]], batch_id=bid)
+        res = self.batch(code, [b["id"]], batch_id=bid)
+        self.assertEqual(res.status_code, 409)
+        self.assertEqual(res.get_json()["error"], "batch_conflict")
+        # 不同课堂复用同一 batch_id 也算冲突
+        code2 = self.create_room()
+        x = self.add_step(code2, "X")
+        res2 = self.batch(code2, [x["id"]], batch_id=bid)
+        self.assertEqual(res2.status_code, 409)
+
+    def test_batch_validation_errors(self):
+        code = self.create_room()
+        a = self.add_step(code, "A")
+        # 缺 batch_id / 太短 / 非法字符
+        self.assertEqual(
+            self.client.post(
+                f"/api/rooms/{code}/reveal-batch", json={"step_ids": [a["id"]]}
+            ).status_code,
+            400,
+        )
+        self.assertEqual(self.batch(code, [a["id"]], batch_id="short").status_code, 400)
+        self.assertEqual(
+            self.batch(code, [a["id"]], batch_id="bad batch id!").status_code, 400
+        )
+        # 空数组 / 未知步骤 / 其他课堂的步骤
+        self.assertEqual(self.batch(code, []).status_code, 400)
+        self.assertEqual(self.batch(code, [999999]).status_code, 400)
+        other = self.create_room()
+        x = self.add_step(other, "X")
+        self.assertEqual(self.batch(code, [x["id"]]).status_code, 400)
+        # 未知课堂
+        self.assertEqual(self.batch("nope", [a["id"]]).status_code, 404)
+        # 板书未被部分写入
+        self.assertEqual(self.board_ids(code), [])
+
+    def test_batch_already_revealed_emits_no_duplicate_event(self):
+        code = self.create_room()
+        a = self.add_step(code, "A")
+        b = self.add_step(code, "B 用 A", [a["id"]])
+        self.assertEqual(self.reveal(a["id"]).status_code, 200)
+        before = len(self.events(code))
+
+        body = self.ok_batch(code, [a["id"], b["id"]])
+        self.assertEqual(
+            [r["status"] for r in body["results"]], ["already_revealed", "revealed"]
+        )
+        new_events = self.events(code)[before:]
+        self.assertEqual(len(new_events), 1)
+        self.assertEqual(new_events[0]["payload"]["step_id"], b["id"])
+
+    def test_batch_dedupes_repeated_ids_keeping_click_order(self):
+        code = self.create_room()
+        a = self.add_step(code, "A")
+        b = self.add_step(code, "B 用 A", [a["id"]])
+        body = self.ok_batch(code, [b["id"], a["id"], b["id"], a["id"]])
+        # 去重后按点击顺序：B 先被拦（A 未公开），随后 A 揭开
+        self.assertEqual([r["step_id"] for r in body["results"]], [b["id"], a["id"]])
+        self.assertEqual(
+            [r["status"] for r in body["results"]], ["blocked", "revealed"]
+        )
+
+
 class ResetAndEventsTests(ProofBoardTestBase):
     def test_reset_hides_all_but_keeps_content(self):
         code = self.create_room()

@@ -8,12 +8,14 @@
   健康检查 -> 录入步骤/前提 -> 缺前提拦截且板书不变 -> 按序揭开 ->
   SSE 逐操作收帧（版本单调、快照只含公开文字）-> 级联收起且无关步骤保留 ->
   改写保存 -> 拦截重揭 -> 按序恢复 -> 循环依赖拒绝 -> 重置 ->
-  断线重连快照追上。
+  断线重连快照追上 ->
+  连点合发（一组一请求、逐步事件帧、被拦续行）-> 丢回包后原组重试（幂等）。
 加 --demo-flow 还会对固定示例课堂 demo 走一遍完整揭开并重置（会清空 demo 板书）。
 """
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import socket
 import sys
@@ -80,6 +82,28 @@ class HttpClient:
                 except json.JSONDecodeError:
                     return exc.code, {"raw": raw}
             return exc.code, raw
+
+    def drop_reply(self, path: str, body: Dict[str, Any]) -> None:
+        """把请求完整发出后立刻断开连接、不读回包 —— 模拟“回包丢失”。
+
+        服务器（gunicorn 线程 worker）会照常把请求处理并提交完，
+        只在写响应时发现客户端已走；客户端侧则完全不知道结果。
+        """
+        from urllib.parse import urlparse
+
+        parsed = urlparse(self.base)
+        conn = http.client.HTTPConnection(
+            parsed.hostname or "127.0.0.1", parsed.port or 80, timeout=15
+        )
+        try:
+            conn.request(
+                "POST",
+                path,
+                body=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                headers={"Content-Type": "application/json; charset=utf-8"},
+            )
+        finally:
+            conn.close()  # 不调用 getresponse()：回包丢失
 
 
 class SSEReader(threading.Thread):
@@ -358,8 +382,123 @@ def run(base: str, demo_flow: bool) -> int:
     states = {s["id"]: s["state"] for s in reset["state"]["steps"]}
     r.check("所有步骤状态为 hidden", all(v == "hidden" for v in states.values()), f"states={states}")
 
+    r.section("10. 连点合发：一组一请求、逐步事件帧、被拦续行")
+    status, created_b = cli.request("POST", "/api/rooms", {"title": "批量自检 " + ts})
+    bcode = created_b["state"]["code"]
+    bids: Dict[str, int] = {}
+    _, resp = cli.request("POST", f"/api/rooms/{bcode}/steps", {"content": "批A 已知", "prereq_ids": []})
+    bids["a"] = resp["state"]["steps"][-1]["id"]
+    _, resp = cli.request("POST", f"/api/rooms/{bcode}/steps", {"content": "批B 用A", "prereq_ids": [bids["a"]]})
+    bids["b"] = resp["state"]["steps"][-1]["id"]
+    _, resp = cli.request("POST", f"/api/rooms/{bcode}/steps", {"content": "批C 用B", "prereq_ids": [bids["b"]]})
+    bids["c"] = resp["state"]["steps"][-1]["id"]
+    _, resp = cli.request("POST", f"/api/rooms/{bcode}/steps", {"content": "批D 独立", "prereq_ids": []})
+    bids["d"] = resp["state"]["steps"][-1]["id"]
+
+    reader_b = SSEReader(base, f"/api/stream/{bcode}")
+    reader_b.start()
+    wait_for(reader_b, lambda e: e["event"] == "snapshot", timeout=10)
+
+    batch_id_1 = f"selfcheck-{ts}-chain"
+    status, bout = cli.request("POST", f"/api/rooms/{bcode}/reveal-batch",
+                               {"batch_id": batch_id_1,
+                                "step_ids": [bids["a"], bids["b"], bids["c"], bids["d"]]})
+    r.check("连点 4 步合成一个请求且全部揭开",
+            status == 200 and [x["status"] for x in bout["results"]] == ["revealed"] * 4,
+            f"status={status} body={bout}")
+    r.check("整组返回一份完整讲师板书（4 步全公开）",
+            bout is not None and [s["state"] for s in bout["state"]["steps"]] == ["revealed"] * 4)
+    r.check("首次处理 replayed=false", bout is not None and bout.get("replayed") is False)
+
+    last_frame = wait_for(
+        reader_b,
+        lambda e: e["event"] == "update" and len(e["data"].get("board", {}).get("steps", [])) == 4,
+        timeout=10,
+    )
+    r.check("学生端按序收到该组每一步的公开板书（末帧含 4 步）", last_frame is not None)
+    b_updates = [u for u in reader_b.update_events() if u["data"].get("type") == "step_revealed"]
+    r.check("每次成功揭开各一帧（共 4 帧 step_revealed）", len(b_updates) == 4,
+            f"收到 {len(b_updates)} 帧")
+    if len(b_updates) == 4:
+        sizes = [len(u["data"]["board"]["steps"]) for u in b_updates]
+        r.check("帧内板书逐步增长 1→2→3→4", sizes == [1, 2, 3, 4], f"sizes={sizes}")
+        vers = [u["data"]["version"] for u in b_updates]
+        r.check("帧版本严格单调", vers == sorted(vers) and len(set(vers)) == 4, f"versions={vers}")
+    reader_b.stop_reader()
+
+    # 被拦步骤不中断同组后续点击
+    _, resp = cli.request("POST", f"/api/rooms/{bcode}/steps", {"content": "批E 用C", "prereq_ids": [bids["c"]]})
+    bids["e"] = resp["state"]["steps"][-1]["id"]
+    cli.request("POST", f"/api/rooms/{bcode}/reset")
+    status, bout2 = cli.request("POST", f"/api/rooms/{bcode}/reveal-batch",
+                                {"batch_id": f"selfcheck-{ts}-reverse",
+                                 "step_ids": [bids["e"], bids["c"], bids["a"]]})
+    statuses2 = {x["step_id"]: x for x in bout2["results"]}
+    r.check("倒序连点：E、C 被拦且指出缺哪步，A 照常揭开",
+            status == 200
+            and statuses2[bids["e"]]["status"] == "blocked"
+            and [m["pos"] for m in statuses2[bids["e"]]["missing"]] == [3]
+            and statuses2[bids["c"]]["status"] == "blocked"
+            and statuses2[bids["a"]]["status"] == "revealed",
+            f"status={status} results={bout2.get('results') if bout2 else None}")
+    _, board_b = cli.request("GET", f"/api/boards/{bcode}")
+    r.check("被拦后板书只含成功揭开的 A", [s["id"] for s in board_b["steps"]] == [bids["a"]])
+
+    r.section("11. 丢回包后原组重试：幂等 + 他端收起不复活")
+    status, created_c = cli.request("POST", "/api/rooms", {"title": "重试自检 " + ts})
+    ccode = created_c["state"]["code"]
+    _, resp = cli.request("POST", f"/api/rooms/{ccode}/steps", {"content": "试A 已知", "prereq_ids": []})
+    ca = resp["state"]["steps"][-1]["id"]
+    _, resp = cli.request("POST", f"/api/rooms/{ccode}/steps", {"content": "试B 用A", "prereq_ids": [ca]})
+    cb = resp["state"]["steps"][-1]["id"]
+    _, room_c0 = cli.request("GET", f"/api/rooms/{ccode}")
+    v0 = room_c0["state"]["version"]
+
+    batch_id_2 = f"selfcheck-{ts}-lost"
+    payload2 = {"batch_id": batch_id_2, "step_ids": [ca, cb]}
+    cli.drop_reply(f"/api/rooms/{ccode}/reveal-batch", payload2)
+    time.sleep(1.2)  # 等服务器把已收到的请求处理并提交完
+
+    _, room_c1 = cli.request("GET", f"/api/rooms/{ccode}")
+    r.check("回包虽丢，服务器已处理该组（版本 +2）",
+            room_c1["state"]["version"] == v0 + 2,
+            f"v0={v0} v1={room_c1['state']['version']}")
+
+    status, retry1 = cli.request("POST", f"/api/rooms/{ccode}/reveal-batch", payload2)
+    r.check("原组重试 200 且 replayed=true",
+            status == 200 and retry1.get("replayed") is True,
+            f"status={status} body={retry1}")
+    r.check("重试沿用当时的结果（两步均 revealed）",
+            retry1 is not None and [x["status"] for x in retry1["results"]] == ["revealed", "revealed"])
+    _, room_c2 = cli.request("GET", f"/api/rooms/{ccode}")
+    r.check("重试没有产生任何新写入（版本不变）",
+            room_c2["state"]["version"] == v0 + 2,
+            f"version={room_c2['state']['version']}")
+
+    # 另一窗口将其中一步收起，再次重试后它仍收着
+    status, _ = cli.request("POST", f"/api/steps/{cb}/collapse")
+    r.check("另一窗口收起 B 成功", status == 200, f"status={status}")
+    status, retry2 = cli.request("POST", f"/api/rooms/{ccode}/reveal-batch", payload2)
+    r.check("收起后再次重试仍 replayed=true", status == 200 and retry2.get("replayed") is True)
+    states_c = {s["id"]: s["state"] for s in retry2["state"]["steps"]}
+    r.check("重试后 B 仍保持收起、A 仍公开（当前板书为准）",
+            states_c.get(cb) == "collapsed" and states_c.get(ca) == "revealed",
+            f"states={states_c}")
+    _, board_c = cli.request("GET", f"/api/boards/{ccode}")
+    r.check("学生板书只剩 A", [s["id"] for s in board_c["steps"]] == [ca])
+
+    # 同一 batch_id 换内容 -> 409 冲突
+    status, conflict = cli.request("POST", f"/api/rooms/{ccode}/reveal-batch",
+                                   {"batch_id": batch_id_2, "step_ids": [ca]})
+    r.check("同 batch_id 不同内容被 409 拒绝",
+            status == 409 and conflict.get("error") == "batch_conflict",
+            f"status={status} body={conflict}")
+
+    cli.request("POST", f"/api/rooms/{bcode}/reset")
+    cli.request("POST", f"/api/rooms/{ccode}/reset")
+
     if demo_flow:
-        r.section("10. demo 示例课堂完整走查（结束后重置）")
+        r.section("12. demo 示例课堂完整走查（结束后重置）")
         _, demo_state = cli.request("GET", "/api/rooms/demo")
         demo_steps = demo_state["state"]["steps"]
         ok_all = True

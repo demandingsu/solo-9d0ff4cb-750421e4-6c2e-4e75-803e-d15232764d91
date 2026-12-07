@@ -26,6 +26,14 @@ STATE_COLLAPSED = "collapsed"
 CONTENT_MAX_LEN = 4000
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
+# 批量揭开：batch_id 与单组规模的约束（客户端每组连点生成一个幂等键）
+BATCH_ID_MIN_LEN = 8
+BATCH_ID_MAX_LEN = 72
+BATCH_ID_ALPHABET = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
+)
+BATCH_MAX_STEPS = 200
+
 
 class BoardError(Exception):
     """业务错误基类。"""
@@ -54,6 +62,10 @@ class RevealBlocked(BoardError):
         self.missing = missing
         names = "、".join(f"第{m['pos']}步" for m in missing)
         super().__init__(f"前提尚未公开：{names}")
+
+
+class BatchConflict(BoardError):
+    """同一 batch_id 被用于内容不同的另一组请求（幂等键冲突）。"""
 
 
 # ---------------------------------------------------------------------------
@@ -395,6 +407,19 @@ def add_step(
     return teacher_state(conn, code), payload
 
 
+def _missing_prereq_briefs(
+    conn: sqlite3.Connection, code: str, step_id: int
+) -> List[Dict[str, Any]]:
+    """按当前事务内可见的板书状态，列出该步尚未公开的直接前提。"""
+    prereq_rows = [
+        get_step(conn, pid)
+        for pid in dependency_map(conn, code).get(int(step_id), [])
+    ]
+    return [
+        _brief(p) for p in prereq_rows if p is not None and p["state"] != STATE_REVEALED
+    ]
+
+
 def reveal_step(
     conn: sqlite3.Connection, step_id: int
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
@@ -402,11 +427,7 @@ def reveal_step(
     step = require_step(conn, step_id)
     code = step["classroom_code"]
 
-    prereq_rows = [
-        get_step(conn, pid)
-        for pid in dependency_map(conn, code).get(int(step_id), [])
-    ]
-    missing = [_brief(p) for p in prereq_rows if p is not None and p["state"] != STATE_REVEALED]
+    missing = _missing_prereq_briefs(conn, code, int(step_id))
     if missing:
         # 明确不写库：板书保持原样。
         raise RevealBlocked(missing)
@@ -420,6 +441,110 @@ def reveal_step(
         conn, code, "step_revealed", {"step_id": int(step_id)}
     )
     return teacher_state(conn, code), payload
+
+
+def _validate_batch_id(batch_id: Any) -> str:
+    if not isinstance(batch_id, str):
+        raise ValidationError("缺少批次编号 batch_id")
+    bid = batch_id.strip()
+    if not (BATCH_ID_MIN_LEN <= len(bid) <= BATCH_ID_MAX_LEN):
+        raise ValidationError(
+            f"批次编号长度须在 {BATCH_ID_MIN_LEN}–{BATCH_ID_MAX_LEN} 字符之间"
+        )
+    if any(ch not in BATCH_ID_ALPHABET for ch in bid):
+        raise ValidationError("批次编号只能包含字母、数字、短横线与下划线")
+    return bid
+
+
+def _validate_batch_steps(
+    conn: sqlite3.Connection, code: str, step_ids: Any
+) -> List[int]:
+    """校验并规范化一组步骤 id：非空、限量、属于本课堂、按点击顺序去重。"""
+    if not isinstance(step_ids, (list, tuple)) or not step_ids:
+        raise ValidationError("step_ids 必须是非空数组")
+    if len(step_ids) > BATCH_MAX_STEPS:
+        raise ValidationError(f"单组最多 {BATCH_MAX_STEPS} 步")
+    valid_ids = {int(s["id"]) for s in list_steps(conn, code)}
+    ordered: List[int] = []
+    for raw in step_ids:
+        try:
+            sid = int(raw)
+        except (TypeError, ValueError):
+            raise ValidationError(f"非法的步骤编号：{raw!r}")
+        if sid not in valid_ids:
+            raise ValidationError(f"步骤不存在或不属于本课堂：{sid}")
+        if sid not in ordered:
+            ordered.append(sid)
+    return ordered
+
+
+def reveal_batch(
+    conn: sqlite3.Connection, code: str, batch_id: Any, step_ids: Any
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any], bool]:
+    """把短时间内的多次“揭开”点击合成一组，按点击顺序逐步处理。
+
+    * 每步都用“处理到该步时”的板书状态核对前提（同组前序揭开即时生效）；
+    * 缺前提的步骤记入结果（``blocked`` + ``missing``），不中断后续步骤；
+    * 每次成功揭开都单独记录一条事件（版本 +1、内嵌操作后公开快照），
+      学生端仍按顺序收到每一步的公开板书；
+    * ``batch_id`` 是幂等键：回包丢失后用原 batch_id 重试时，直接返回
+      当时存下的处理结果与当前完整板书，不做任何写入 —— 因此已被其他
+      窗口收起的步骤在重试后仍保持收起。
+
+    返回 ``(results, teacher_state, replayed)``。
+    """
+    require_room(conn, code)
+    bid = _validate_batch_id(batch_id)
+    ordered = _validate_batch_steps(conn, code, step_ids)
+
+    stored = conn.execute(
+        "SELECT classroom_code AS code, step_ids_json AS ids, results_json AS results "
+        "FROM reveal_batches WHERE batch_id = ?",
+        (bid,),
+    ).fetchone()
+    if stored is not None:
+        if stored["code"] != code or json.loads(stored["ids"]) != ordered:
+            raise BatchConflict("批次编号已被另一组请求使用，请换一组重新点击")
+        # 幂等重放：沿用当时的结果；板书状态以当前为准（见返回值第二项）。
+        return json.loads(stored["results"]), teacher_state(conn, code), True
+
+    pos_by_id = {int(s["id"]): int(s["pos"]) for s in list_steps(conn, code)}
+    results: List[Dict[str, Any]] = []
+    for sid in ordered:
+        step = require_step(conn, sid)
+        entry: Dict[str, Any] = {"step_id": sid, "pos": pos_by_id[sid]}
+        if step["state"] == STATE_REVEALED:
+            # 已公开（例如同组前序或他端已揭开）：不再产生事件。
+            entry["status"] = "already_revealed"
+        else:
+            missing = _missing_prereq_briefs(conn, code, sid)
+            if missing:
+                entry["status"] = "blocked"
+                entry["missing"] = missing
+            else:
+                conn.execute(
+                    "UPDATE steps SET state = 'revealed', "
+                    "updated_at = datetime('now') WHERE id = ?",
+                    (sid,),
+                )
+                _record_event(
+                    conn, code, "step_revealed",
+                    {"step_id": sid, "batch_id": bid},
+                )
+                entry["status"] = "revealed"
+        results.append(entry)
+
+    conn.execute(
+        "INSERT INTO reveal_batches(batch_id, classroom_code, step_ids_json, "
+        "results_json) VALUES (?, ?, ?, ?)",
+        (
+            bid,
+            code,
+            json.dumps(ordered, ensure_ascii=False),
+            json.dumps(results, ensure_ascii=False),
+        ),
+    )
+    return results, teacher_state(conn, code), False
 
 
 def collapse_for_rewrite(

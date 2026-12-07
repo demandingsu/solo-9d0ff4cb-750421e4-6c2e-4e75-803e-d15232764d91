@@ -16,6 +16,20 @@
   var data = null;
   var editingId = null; // 当前正在改写的步骤 id；编辑期间暂停自动重渲染
 
+  // ---------------- 连点合发（批量揭开）状态 ----------------
+  // 短时间内的多次“揭开此步”点击先进入队列并标为“待处理”，
+  // 窗口结束后合成一个请求发出；等回包期间新点击继续入队，
+  // 作为下一组发送。每组带客户端生成的 batch_id（幂等键）：
+  // 回包丢失时按原 batch_id 重试，服务端已处理的步骤沿用当时结果。
+  var BATCH_WINDOW_MS = 450;
+  var revealQueue = [];      // 待发送的步骤 id（按点击顺序）
+  var revealQueued = {};     // id -> true：已入队、未发出（待处理）
+  var revealSending = {};    // id -> true：已发出、等待回包（提交中）
+  var failedBatch = null;    // {batchId, ids}：回包丢失、可重试的一组
+  var revealInFlight = false;
+  var revealTimer = null;
+  var batchCounter = 0;
+
   // ---------------- 小工具 ----------------
 
   function esc(value) {
@@ -86,13 +100,29 @@
     }).join("");
   }
 
+  function isFailedId(id) {
+    return !!failedBatch && failedBatch.ids.indexOf(id) !== -1;
+  }
+
+  function isBusyId(id) {
+    return !!(revealQueued[id] || revealSending[id]) || isFailedId(id);
+  }
+
+  function pendingBadge(step) {
+    if (revealSending[step.id]) return '<span class="badge sending">提交中…</span>';
+    if (isFailedId(step.id)) return '<span class="badge failed">发送失败·待重试</span>';
+    if (revealQueued[step.id]) return '<span class="badge pending">待处理</span>';
+    return "";
+  }
+
   function renderViewCard(step) {
-    var revealDisabled = step.state === "revealed" ? "disabled" : "";
+    var revealDisabled = (step.state === "revealed" || isBusyId(step.id)) ? "disabled" : "";
     return (
       '<div class="card-main">' +
         '<div class="card-head">' +
           '<span class="pos-badge">第 ' + step.pos + " 步</span>" +
           '<span class="badge ' + step.state + '">' + STATE_LABEL[step.state] + "</span>" +
+          pendingBadge(step) +
         "</div>" +
         '<p class="step-content">' + esc(step.content) + "</p>" +
         '<div class="prereq-line"><span>用到的前提：</span>' + prereqChips(step) + "</div>" +
@@ -176,10 +206,29 @@
     }).join("");
   }
 
+  function renderRetryBanner() {
+    if (!failedBatch) {
+      if (bannerEl.dataset.mode === "retry") bannerEl.innerHTML = "";
+      return;
+    }
+    bannerEl.dataset.mode = "retry";
+    bannerEl.innerHTML =
+      '<div class="retry-banner">' +
+        "<span>上一组 " + failedBatch.ids.length +
+        " 步的揭开请求未收到服务器回复（服务器可能已处理）。可按原组重试：" +
+        "已处理的步骤会沿用当时的结果，不会被重复揭开。</span>" +
+        '<span class="retry-actions">' +
+          '<button type="button" class="btn small primary" id="retry-batch-btn">重试该组</button>' +
+          '<button type="button" class="btn small ghost" id="discard-batch-btn">放弃并刷新</button>' +
+        "</span>" +
+      "</div>";
+  }
+
   function renderAll() {
     renderHead();
     renderList();
     renderAddPrereqs();
+    renderRetryBanner();
   }
 
   function findCard(id) {
@@ -225,24 +274,115 @@
 
   // ---------------- 动作 ----------------
 
-  async function doReveal(id, btn) {
-    var card = findCard(id);
-    btn.disabled = true;
+  function genBatchId() {
+    batchCounter += 1;
+    return "rb-" + Date.now().toString(36) + "-" +
+      Math.random().toString(36).slice(2, 10) + "-" + batchCounter;
+  }
+
+  // 点击“揭开此步”：不立即发请求，先入队并标“待处理”，窗口内连点合成一组。
+  function queueReveal(id) {
+    if (!data) return;
+    var step = null;
+    data.steps.forEach(function (s) { if (s.id === id) step = s; });
+    if (!step || step.state === "revealed" || isBusyId(id)) return;
+    revealQueue.push(id);
+    revealQueued[id] = true;
+    renderAll();
+    scheduleRevealFlush();
+  }
+
+  function scheduleRevealFlush() {
+    if (revealTimer) window.clearTimeout(revealTimer);
+    revealTimer = window.setTimeout(flushRevealQueue, BATCH_WINDOW_MS);
+  }
+
+  function flushRevealQueue() {
+    if (revealInFlight || failedBatch || !revealQueue.length) return;
+    var ids = revealQueue;
+    revealQueue = [];
+    ids.forEach(function (id) {
+      delete revealQueued[id];
+      revealSending[id] = true;
+    });
+    sendRevealBatch(genBatchId(), ids);
+  }
+
+  async function sendRevealBatch(batchId, ids) {
+    revealInFlight = true;
+    renderAll();
     try {
-      var r = await api("/api/steps/" + id + "/reveal", { method: "POST" });
+      var r = await api("/api/rooms/" + encodeURIComponent(code) + "/reveal-batch", {
+        method: "POST",
+        body: JSON.stringify({ batch_id: batchId, step_ids: ids })
+      });
+      ids.forEach(function (id) { delete revealSending[id]; });
+      failedBatch = null;
       data = r.state;
       renderAll();
-      toast("第 " + (data.steps.find(function (s) { return s.id === id; }) || {}).pos + " 步已揭开，学生端同步可见", "ok");
+      applyBatchResults(r.results || [], !!r.replayed);
     } catch (err) {
-      btn.disabled = false;
-      if (err.body && err.body.error === "reveal_blocked") {
-        if (card) showFeedback(card, missingHtml(err.body.missing || []));
-        toast("前提未齐：还缺 " + (err.body.missing || []).length + " 步，板书未改变", "warn", 5200);
+      if (err.status && err.status >= 400 && err.status < 500) {
+        // 请求本身被拒绝（参数/幂等键冲突）：重试无意义，丢弃该组并与服务器对齐
+        ids.forEach(function (id) { delete revealSending[id]; });
+        failedBatch = null;
+        toast(err.message, "err", 5200);
+        try { await loadState(); } catch (e) { /* 保持现状 */ }
       } else {
-        toast(err.message, "err");
+        // 回包丢失 / 网络失败：保留原组（含原 batch_id），标出后可一键重试
+        ids.forEach(function (id) { delete revealSending[id]; });
+        failedBatch = { batchId: batchId, ids: ids };
+        renderAll();
+        toast("未收到服务器回复，该组已标记为待重试", "err", 4200);
       }
+    } finally {
+      revealInFlight = false;
+      // 等回包期间积累的新点击，作为下一组发送
+      if (revealQueue.length) scheduleRevealFlush();
     }
   }
+
+  function applyBatchResults(results, replayed) {
+    var revealedCount = 0;
+    var blocked = [];
+    results.forEach(function (r) {
+      if (r.status === "revealed") revealedCount += 1;
+      else if (r.status === "blocked") blocked.push(r);
+    });
+    // 缺前提的步骤：在各自卡片内指出还缺哪几步
+    blocked.forEach(function (r) {
+      var card = findCard(r.step_id);
+      if (card) showFeedback(card, missingHtml(r.missing || []));
+    });
+    if (replayed) {
+      toast("该组此前已在服务器生效，已按当时的结果同步当前板书", "ok", 4600);
+    } else if (revealedCount > 0) {
+      toast("本组 " + revealedCount + " 步已揭开，学生端同步可见", "ok");
+    }
+    if (blocked.length > 0) {
+      toast(blocked.length + " 步前提未齐被拦（卡片内已标出缺哪几步），其余步骤照常处理", "warn", 5600);
+    }
+  }
+
+  function retryFailedBatch() {
+    if (!failedBatch || revealInFlight) return;
+    sendRevealBatch(failedBatch.batchId, failedBatch.ids);
+  }
+
+  async function discardFailedBatch() {
+    if (!failedBatch) return;
+    failedBatch.ids.forEach(function (id) { delete revealSending[id]; });
+    failedBatch = null;
+    try { await loadState(); } catch (e) { /* 保持现状 */ }
+    renderAll();
+    toast("已放弃重试，板书已与服务器同步", "info");
+    if (revealQueue.length) scheduleRevealFlush();
+  }
+
+  bannerEl.addEventListener("click", function (e) {
+    if (e.target.closest("#retry-batch-btn")) retryFailedBatch();
+    else if (e.target.closest("#discard-batch-btn")) discardFailedBatch();
+  });
 
   async function doPrepareEdit(id) {
     try {
@@ -302,7 +442,7 @@
     if (!btn) return;
     var id = Number(btn.dataset.id);
     var act = btn.dataset.act;
-    if (act === "reveal") doReveal(id, btn);
+    if (act === "reveal") queueReveal(id);
     else if (act === "edit") doPrepareEdit(id);
     else if (act === "save-edit") doSaveEdit(id);
     else if (act === "cancel-edit") { editingId = null; renderAll(); toast("已取消编辑；收起状态保持，可重新揭开"); }
@@ -342,9 +482,18 @@
       var r = await api("/api/rooms/" + encodeURIComponent(code) + "/reset", { method: "POST" });
       data = r.state;
       editingId = null;
+      // 重置后一切在途/失败的揭开组都失去意义，清掉标记与重试条
+      revealQueue = [];
+      revealQueued = {};
+      revealSending = {};
+      failedBatch = null;
+      if (revealTimer) { window.clearTimeout(revealTimer); revealTimer = null; }
       renderAll();
+      bannerEl.dataset.mode = "";
       bannerEl.innerHTML = '<div class="missing-box" style="border-color:#bfe6d2;background:var(--ok-bg);color:#177a4e">板书已重置，所有步骤回到未揭开状态。</div>';
-      window.setTimeout(function () { bannerEl.innerHTML = ""; }, 4000);
+      window.setTimeout(function () {
+        if (bannerEl.dataset.mode !== "retry") bannerEl.innerHTML = "";
+      }, 4000);
       toast("板书已重置", "ok");
     } catch (err) {
       toast(err.message, "err");

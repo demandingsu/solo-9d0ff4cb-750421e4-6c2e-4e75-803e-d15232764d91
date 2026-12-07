@@ -166,11 +166,10 @@ async function main() {
   check("标题来自服务器", tDoc.getElementById("room-title").textContent === "DOM 讲师冒烟",
     tDoc.getElementById("room-title").textContent);
 
-  // 点击 C 的揭开 -> 409 -> 卡片内出现缺失提示（第 2 步）
-  const cardC = tDoc.querySelector(`.step-card[data-id="${C.id}"]`);
-  click(cardC.querySelector('button[data-act="reveal"]'));
-  await sleep(700);
-  const fbC = cardC.querySelector("[data-role=feedback]");
+  // 点击 C 的揭开 -> 合批后该步被拦 -> 卡片内出现缺失提示（第 2 步）
+  click(tDoc.querySelector(`.step-card[data-id="${C.id}"] button[data-act="reveal"]`));
+  await sleep(950); // 450ms 合批窗口 + 请求往返
+  const fbC = tDoc.querySelector(`.step-card[data-id="${C.id}"] [data-role=feedback]`);
   check("缺前提时卡片内显示 missing-box", !!fbC && fbC.querySelector(".missing-box"), fbC && fbC.innerHTML.slice(0, 120));
   check("缺失提示点名第 2 步", fbC && fbC.textContent.includes("第 2 步"));
   const boardEmpty = (await api("GET", `/api/boards/${tRoom}`)).json;
@@ -178,11 +177,11 @@ async function main() {
 
   // 依次揭开 A、B
   click(tDoc.querySelector(`.step-card[data-id="${A.id}"] button[data-act="reveal"]`));
-  await sleep(700);
+  await sleep(950);
   check("A 揭开后徽章为已公开",
     tDoc.querySelector(`.step-card[data-id="${A.id}"] .badge`).textContent.includes("已公开"));
   click(tDoc.querySelector(`.step-card[data-id="${B.id}"] button[data-act="reveal"]`));
-  await sleep(700);
+  await sleep(950);
   check("A 公开后 B 可揭开",
     tDoc.querySelector(`.step-card[data-id="${B.id}"] .badge`).textContent.includes("已公开"));
 
@@ -211,17 +210,17 @@ async function main() {
 
   // C 重揭被拦（B collapsed），然后 B、C 依次恢复
   click(tDoc.querySelector(`.step-card[data-id="${C.id}"] button[data-act="reveal"]`));
-  await sleep(700);
+  await sleep(950);
   check("B 收起时 C 揭开被拦并提示第 2 步",
     !!tDoc.querySelector(`.step-card[data-id="${C.id}"] .missing-box`) &&
     tDoc.querySelector(`.step-card[data-id="${C.id}"] .missing-box`).textContent.includes("第 2 步"));
   click(tDoc.querySelector(`.step-card[data-id="${B.id}"] button[data-act="reveal"]`));
-  await sleep(700);
+  await sleep(950);
   check("B 重新揭开成功且显示新文字",
     tDoc.querySelector(`.step-card[data-id="${B.id}"] .badge`).textContent.includes("已公开") &&
     tDoc.querySelector(`.step-card[data-id="${B.id}"] .step-content`).textContent.includes("T-B 改写后的内容"));
   click(tDoc.querySelector(`.step-card[data-id="${C.id}"] button[data-act="reveal"]`));
-  await sleep(700);
+  await sleep(950);
   check("C 随后揭开成功",
     tDoc.querySelector(`.step-card[data-id="${C.id}"] .badge`).textContent.includes("已公开"));
   const finalBoard = (await api("GET", `/api/boards/${tRoom}`)).json;
@@ -243,6 +242,125 @@ async function main() {
     roomAfterAdd.steps.length === 4 && roomAfterAdd.steps[3].content === "T-D 表单录入的新步骤");
 
   tDom.window.close();
+
+  // ---------------------------------------------------------------
+  console.log("\n=== C. 讲师页连点合发：一窗一请求、待处理标记、按序揭开 ===");
+  const bRoom = (await api("POST", "/api/rooms", { title: "DOM 合批冒烟" })).json.state.code;
+  const bA = (await api("POST", `/api/rooms/${bRoom}/steps`, { content: "批-A 已知", prereq_ids: [] })).json.state.steps.at(-1);
+  const bB = (await api("POST", `/api/rooms/${bRoom}/steps`, { content: "批-B 用A", prereq_ids: [bA.id] })).json.state.steps.at(-1);
+  const bC = (await api("POST", `/api/rooms/${bRoom}/steps`, { content: "批-C 用B", prereq_ids: [bB.id] })).json.state.steps.at(-1);
+  const bD = (await api("POST", `/api/rooms/${bRoom}/steps`, { content: "批-D 独立", prereq_ids: [] })).json.state.steps.at(-1);
+
+  const bDom = await mountPage(`/teacher/${bRoom}`, bRoom, ["teacher.js"]);
+  const bDoc = bDom.window.document;
+  await sleep(700);
+
+  // 包装 fetch：记录 reveal-batch 调用次数与内容
+  const batchCalls = [];
+  const bBaseFetch = bDom.window.fetch;
+  bDom.window.fetch = async (input, init) => {
+    const u = typeof input === "string" ? input : input.url;
+    const res = await bBaseFetch(input, init);
+    if (u.includes("/reveal-batch")) {
+      batchCalls.push({ body: JSON.parse(init.body), json: await res.clone().json() });
+    }
+    return res;
+  };
+
+  // 短窗口内连点 4 步（B、C 依赖前一步，验证同组内按序生效）
+  for (const s of [bA, bB, bC, bD]) {
+    click(bDoc.querySelector(`.step-card[data-id="${s.id}"] button[data-act="reveal"]`));
+    await sleep(40);
+  }
+  check("连点后 4 张卡片立即标出待处理", [bA, bB, bC, bD].every((s) => {
+    const card = bDoc.querySelector(`.step-card[data-id="${s.id}"]`);
+    return card && card.textContent.includes("待处理");
+  }));
+  check("合批窗口未结束时还没有发出请求", batchCalls.length === 0, `calls=${batchCalls.length}`);
+  await sleep(900);
+  check("4 次连点只合成 1 个请求", batchCalls.length === 1, `calls=${batchCalls.length}`);
+  check("请求按点击顺序携带 4 个步骤",
+    batchCalls.length === 1 &&
+    JSON.stringify(batchCalls[0].body.step_ids) === JSON.stringify([bA.id, bB.id, bC.id, bD.id]));
+  check("整组返回一份完整板书且 replayed=false",
+    batchCalls.length === 1 && batchCalls[0].json.ok === true &&
+    batchCalls[0].json.replayed === false &&
+    batchCalls[0].json.state.steps.every((s) => s.state === "revealed"));
+  check("依赖链在同组内按序生效，4 步徽章均为已公开", [bA, bB, bC, bD].every((s) =>
+    bDoc.querySelector(`.step-card[data-id="${s.id}"] .badge`).textContent.includes("已公开")));
+  const bBoard = (await api("GET", `/api/boards/${bRoom}`)).json;
+  check("学生板书含全部 4 步", bBoard.steps.length === 4);
+  bDom.window.close();
+
+  // ---------------------------------------------------------------
+  console.log("\n=== D. 等回包期间继续点 + 丢回包后原组重试 ===");
+  const rRoom = (await api("POST", "/api/rooms", { title: "DOM 重试冒烟" })).json.state.code;
+  const rA = (await api("POST", `/api/rooms/${rRoom}/steps`, { content: "试-A 已知", prereq_ids: [] })).json.state.steps.at(-1);
+  const rB = (await api("POST", `/api/rooms/${rRoom}/steps`, { content: "试-B 独立", prereq_ids: [] })).json.state.steps.at(-1);
+  const rC = (await api("POST", `/api/rooms/${rRoom}/steps`, { content: "试-C 独立", prereq_ids: [] })).json.state.steps.at(-1);
+
+  const rDom = await mountPage(`/teacher/${rRoom}`, rRoom, ["teacher.js"]);
+  const rDoc = rDom.window.document;
+  await sleep(700);
+
+  const rBaseFetch = rDom.window.fetch;
+  const rCalls = [];
+  let slowFirst = true;  // 第一组人为放慢回包，模拟“等回复的间隙”
+  let dropMode = false;  // 之后：服务器照处理、页面收不到回包
+  rDom.window.fetch = async (input, init) => {
+    const u = typeof input === "string" ? input : input.url;
+    if (u.includes("/reveal-batch")) {
+      const rec = { body: JSON.parse(init.body), json: null };
+      rCalls.push(rec); // 发出即记录（不等回包）
+      if (slowFirst) { slowFirst = false; await sleep(700); }
+      const res = await rBaseFetch(input, init);
+      rec.json = await res.clone().json();
+      if (dropMode) throw new Error("模拟回包丢失");
+      return res;
+    }
+    return rBaseFetch(input, init);
+  };
+
+  // A 的组已发出、回包未到时再点 C
+  click(rDoc.querySelector(`.step-card[data-id="${rA.id}"] button[data-act="reveal"]`));
+  await sleep(600); // 超过 450ms 合批窗口：A 已发出，仍在等回包
+  check("A 的组已发出且卡片标为提交中", rCalls.length === 1 &&
+    rDoc.querySelector(`.step-card[data-id="${rA.id}"]`).textContent.includes("提交中"),
+    rDoc.querySelector(`.step-card[data-id="${rA.id}"]`).textContent.slice(0, 90));
+  click(rDoc.querySelector(`.step-card[data-id="${rC.id}"] button[data-act="reveal"]`));
+  await sleep(60);
+  check("等回包期间点击的 C 标为待处理",
+    rDoc.querySelector(`.step-card[data-id="${rC.id}"]`).textContent.includes("待处理"));
+  await sleep(1600); // 第一组回包 -> C 作为下一组自动发出并回包
+  check("等待期间的点击作为下一组自动发出", rCalls.length === 2, `calls=${rCalls.length}`);
+  check("第二组只含 C", rCalls.length === 2 &&
+    JSON.stringify(rCalls[1].body.step_ids) === JSON.stringify([rC.id]));
+  check("A、C 均已公开",
+    rDoc.querySelector(`.step-card[data-id="${rA.id}"] .badge`).textContent.includes("已公开") &&
+    rDoc.querySelector(`.step-card[data-id="${rC.id}"] .badge`).textContent.includes("已公开"));
+
+  // 丢回包：服务器照处理并提交，页面拿到异常 -> 标出待重试 -> 原组重试
+  dropMode = true;
+  click(rDoc.querySelector(`.step-card[data-id="${rB.id}"] button[data-act="reveal"]`));
+  await sleep(1100);
+  check("丢回包后出现原组重试条", !!rDoc.getElementById("retry-batch-btn"));
+  check("B 标为发送失败·待重试",
+    rDoc.querySelector(`.step-card[data-id="${rB.id}"]`).textContent.includes("发送失败"));
+  const boardAfterDrop = (await api("GET", `/api/boards/${rRoom}`)).json;
+  check("服务器其实已处理该组（B 已公开）",
+    boardAfterDrop.steps.some((s) => s.id === rB.id));
+  const callsBeforeRetry = rCalls.length;
+  dropMode = false;
+  click(rDoc.getElementById("retry-batch-btn"));
+  await sleep(700);
+  check("重试复用同一 batch_id", rCalls.length === callsBeforeRetry + 1 &&
+    rCalls[rCalls.length - 1].body.batch_id === rCalls[callsBeforeRetry - 1].body.batch_id,
+    rCalls.map((c) => c.body.batch_id).join(","));
+  check("重试响应为幂等重放 replayed=true",
+    rCalls[rCalls.length - 1].json.replayed === true);
+  check("重试条消失且 B 显示已公开", !rDoc.getElementById("retry-batch-btn") &&
+    rDoc.querySelector(`.step-card[data-id="${rB.id}"] .badge`).textContent.includes("已公开"));
+  rDom.window.close();
 
   console.log(`\nDOM 冒烟：${passed} 通过，${failures.length} 失败`);
   for (const f of failures) console.log("  - " + f);

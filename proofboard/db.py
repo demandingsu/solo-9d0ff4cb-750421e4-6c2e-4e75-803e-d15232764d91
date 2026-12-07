@@ -54,6 +54,16 @@ CREATE TABLE IF NOT EXISTS events (
 );
 
 CREATE INDEX IF NOT EXISTS idx_events_room_seq ON events(classroom_code, seq);
+
+-- 批量揭开请求的幂等记录：客户端为每组连点生成 batch_id；
+-- 回包丢失后按原 batch_id 重试时直接返回当时处理的结果，不重复写入。
+CREATE TABLE IF NOT EXISTS reveal_batches (
+    batch_id        TEXT PRIMARY KEY,
+    classroom_code  TEXT NOT NULL,
+    step_ids_json   TEXT NOT NULL,
+    results_json    TEXT NOT NULL,
+    created_at      TEXT NOT NULL DEFAULT (datetime('now'))
+);
 """
 
 
